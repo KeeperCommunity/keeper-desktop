@@ -1,6 +1,6 @@
 [package]
 name = "keeper-desktop"
-version = "0.2.5"
+version = "0.2.6"
 description = "Bitcoin Keeper Desktop App"
 authors = ["Ben Kaufman"]
 repository = "https://github.com/bithyve/keeper-desktop"
@@ -24,7 +24,10 @@ log = "0.4"
 thiserror = "1.0"
 env_logger = "0.10"
 bitcoin = { version = "0.32", features = ["serde", "base64"] }
-async-hwi = "0.0.27"
+# Narrow backport of upstream's reqwest 0.13 update, preserving signer APIs.
+async-hwi = { path = "../vendor/async-hwi" }
+native-tls = "=0.2.18"
+webpki-root-certs = "=1.0.10"
 x25519-dalek = "2.0.1"
 
 [features]

@@ -13,8 +13,10 @@ import loader from "../../assets/loader.svg";
 import verifyAddressIcon from "../../assets/verify-address-icon.svg";
 import { useDeviceActions } from "../../hooks/useDeviceActions";
 import { useMemo } from "react";
+import { ChannelActionContext } from "../../services/channelSession";
 
 interface DeviceActionModalProps {
+  context: ChannelActionContext;
   isOpen: boolean;
   onClose: () => void;
   network: NetworkType | null;
@@ -44,6 +46,7 @@ const actionTitle = (deviceType: HWIDeviceType) => ({
 });
 
 const DeviceActionModal = ({
+  context,
   isOpen,
   onClose,
   network,
@@ -63,6 +66,7 @@ const DeviceActionModal = ({
   onError,
 }: DeviceActionModalProps) => {
   const { isLoading, handleContinue } = useDeviceActions({
+    context,
     network,
     deviceType,
     actionType,

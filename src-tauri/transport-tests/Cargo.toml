@@ -1,0 +1,17 @@
+[package]
+name = "keeper-transport-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Compile the exact production factory without a GUI or sidecar build input.
+[lib]
+path = "../src/transport_trust.rs"
+
+[dependencies]
+native-tls = "=0.2.18"
+sha2 = "0.10.6"
+webpki-root-certs = "=1.0.10"
+
+[dev-dependencies]
+serde_json = "1"

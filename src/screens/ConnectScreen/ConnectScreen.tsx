@@ -3,7 +3,14 @@ import keeperLogo from "../../assets/keeper-logo.svg";
 import instructionsIcon from "../../assets/instructions-icon.svg";
 import refreshIcon from "../../assets/refresh.svg";
 
-import { useEffect, useState, useCallback } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/tauri";
 import { listen } from "@tauri-apps/api/event";
@@ -16,29 +23,15 @@ import {
   NetworkType,
 } from "../../helpers/devices";
 import ModalsManager from "../../modals/ModalManager";
+import ErrorModal from "../../modals/ErrorModal/ErrorModal";
 import SubscriptionsModal from "../../modals/SubscriptionsModal/SubscriptionsModal";
 import hwiService from "../../services/hwiService";
 import { version } from "../../../package.json";
-
-interface ChannelMessagePayload {
-  data: {
-    signerType: string;
-    action: string;
-    accountNumber?: number;
-    psbt?: { serializedPSBT: string };
-    descriptorString?: string;
-    miniscriptPolicy?: string;
-    addressIndex?: number;
-    walletName?: string;
-    hmac?: string;
-    firstExtAdd?: string;
-    receivingAddress?: string;
-    // Subscription data
-    appId?: string;
-    roomId?: string;
-  };
-  network: string;
-}
+import { validateChannelMessage } from "./validateChannelMessage";
+import {
+  ChannelActionContext,
+  currentBitboxPairingCode,
+} from "../../services/channelSession";
 
 const ConnectScreen = () => {
   const { openModal, openModalHandler, closeModalHandler } = useModalState();
@@ -56,13 +49,29 @@ const ConnectScreen = () => {
   const [hmac, setHmac] = useState<string | null>(null);
   const [expectedAddress, setExpectedAddress] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
+  const [packetError, setPacketError] = useState<string | null>(null);
   const [pairingCode, setPairingCode] = useState<string | null>(null);
 
   // Subscriptions state variables
   const [isSubscriptionsModalOpen, setSubscriptionsModalOpen] = useState(false);
   const [subscriptionsData, setSubscriptionsData] = useState({});
 
+  const activeRoom = useRef<string | null>(null);
+  const [requestRoom, setRequestRoom] = useState<string | null>(null);
+  const requestContext = useMemo<ChannelActionContext | null>(
+    () =>
+      requestRoom
+        ? {
+            expectedRoom: requestRoom,
+            isCurrent: () => activeRoom.current === requestRoom,
+          }
+        : null,
+    [requestRoom],
+  );
+
   const handleConnectResult = async (devices: HWIDevice[]) => {
+    const context = requestContext;
+    if (!context?.isCurrent()) return;
     setPairingCode(null);
     if (devices.length > 1) {
       openModalHandler("multipleDevices");
@@ -71,13 +80,15 @@ const ConnectScreen = () => {
     } else {
       if (deviceType && network) {
         await hwiService.setHWIClient(
+          context,
           devices[0].fingerprint,
           deviceType,
           network.toLowerCase(),
         );
+        if (!context.isCurrent()) return;
         if (devices[0].needs_pin_sent) {
-          await hwiService.promptPin();
-          openModalHandler("pin");
+          await hwiService.promptPin(context);
+          if (context.isCurrent()) openModalHandler("pin");
         } else {
           openModalHandler("deviceActionSuccess");
         }
@@ -86,61 +97,100 @@ const ConnectScreen = () => {
   };
 
   const handleActionSuccess = () => {
-    openModalHandler("deviceActionSuccess");
+    if (requestContext?.isCurrent()) openModalHandler("deviceActionSuccess");
   };
 
   const handleError = useCallback(
     (error: string) => {
+      if (!requestContext?.isCurrent()) return;
       setPairingCode(null);
 
       setErrorMessage(error);
       openModalHandler("error");
     },
-    [openModalHandler],
+    [openModalHandler, requestContext],
   );
-
-  const { data: channelSecret, refetch: regenerateQR } = useQuery({
+  const {
+    data: pairingSession,
+    refetch: regenerateQR,
+    isFetching: isRegeneratingQR,
+    isError: hasPairingError,
+  } = useQuery({
     queryKey: ["channelSecret"],
-    queryFn: () => invoke<string>("generate_encryption_key"),
+    queryFn: () =>
+      invoke<{ secret: string; room: string }>("generate_encryption_key"),
     staleTime: 15 * 60 * 1000, // 15 minutes
     refetchOnWindowFocus: false,
   });
 
+  useLayoutEffect(() => {
+    activeRoom.current =
+      isRegeneratingQR || hasPairingError
+        ? null
+        : (pairingSession?.room ?? null);
+    return () => {
+      activeRoom.current = null;
+    };
+  }, [pairingSession, isRegeneratingQR, hasPairingError]);
+
+  const rotatePairingQR = () => {
+    // Invalidate queued events and close pending actions before native rotation.
+    activeRoom.current = null;
+    setRequestRoom(null);
+    openModalHandler(null);
+    setDeviceType(null);
+    setPairingCode(null);
+    setSubscriptionsModalOpen(false);
+    void regenerateQR();
+  };
+
   useEffect(() => {
     const unsubscribe = listen(
       "channel-message",
-      async (channelMessage: { payload: ChannelMessagePayload }) => {
+      (channelMessage: { payload: unknown }) => {
+        const request = validateChannelMessage(
+          channelMessage.payload,
+          activeRoom.current,
+        );
+        if (!request.ok) {
+          openModalHandler(null);
+          setPacketError(request.error);
+          return;
+        }
+
+        setPacketError(null);
+        setRequestRoom(activeRoom.current);
+        if (request.kind === "purchase") {
+          setSubscriptionsData({
+            appId: request.appId,
+            roomId: request.roomId,
+          });
+          openSubscriptionsModal();
+          return;
+        }
+
         setAccountNumber(null);
+        setAddressIndex(null);
         setDescriptor(null);
         setExpectedAddress(null);
         setHmac(null);
         setMiniscriptPolicy(null);
         setPsbt(null);
         setWalletName(null);
-        const { data, network } = channelMessage.payload;
+        const { data, network, deviceType } = request;
         switch (data.action) {
           case "ADD_DEVICE":
-            if (data.accountNumber) {
-              setAccountNumber(data.accountNumber);
-            } else {
-              setAccountNumber(0);
-            }
+            setAccountNumber(data.accountNumber ?? 0);
             setActionType("shareXpubs");
             break;
           case "HEALTH_CHECK":
-            if (data.accountNumber) {
-              setAccountNumber(data.accountNumber);
-            } else {
-              setAccountNumber(0);
-            }
+            setAccountNumber(data.accountNumber ?? 0);
             setActionType("healthCheck");
             break;
           case "SIGN_TX":
             setActionType("signTx");
             if (data.psbt) {
               setPsbt(data.psbt.serializedPSBT);
-            } else {
-              handleError("PSBT was not provided");
             }
             if (data.miniscriptPolicy) {
               setMiniscriptPolicy(data.miniscriptPolicy);
@@ -165,15 +215,9 @@ const ConnectScreen = () => {
               } else {
                 setWalletName("Vault");
               }
-            } else {
-              handleError(
-                "No descriptor or Miniscript policy was not provided",
-              );
             }
             if (data.firstExtAdd) {
               setExpectedAddress(data.firstExtAdd);
-            } else {
-              handleError("Expected address was not provided");
             }
             break;
           case "VERIFY_ADDRESS":
@@ -191,30 +235,17 @@ const ConnectScreen = () => {
               } else {
                 setWalletName("Vault");
               }
-            } else {
-              handleError("Descriptor or Miniscript policy is required");
             }
             if (data.hmac) {
               setHmac(data.hmac);
             }
             if (data.receivingAddress) {
               setExpectedAddress(data.receivingAddress);
-            } else {
-              handleError("Expected address was not provided");
             }
             break;
-          case "PURCHASE_SUBS":
-            setSubscriptionsData({
-              appId: data.appId,
-              roomId: data.roomId,
-            });
-            openSubscriptionsModal();
-            return;
-          default:
-            handleError("Unsupported action received");
         }
-        setDeviceType(data.signerType.toLowerCase() as HWIDeviceType);
-        setNetwork(network as NetworkType);
+        setDeviceType(deviceType);
+        setNetwork(network);
         setCurrentAction("connect");
         openModalHandler("deviceAction");
       },
@@ -223,14 +254,19 @@ const ConnectScreen = () => {
     return () => {
       unsubscribe.then((f) => f());
     };
-  }, [openModalHandler, handleError]);
+  }, [openModalHandler]);
 
   useEffect(() => {
     const unsubscribe = listen(
       "bitbox-pairing-code",
-      (event: { payload: string }) => {
-        if (event.payload) {
-          setPairingCode(event.payload);
+      (event: { payload: unknown }) => {
+        const code = currentBitboxPairingCode(
+          event.payload,
+          requestContext,
+          deviceType,
+        );
+        if (code !== null) {
+          setPairingCode(code);
         }
       },
     );
@@ -238,7 +274,7 @@ const ConnectScreen = () => {
     return () => {
       unsubscribe.then((f) => f());
     };
-  }, [openModalHandler]);
+  }, [requestContext, deviceType]);
 
   const openSubscriptionsModal = () => {
     setSubscriptionsModalOpen(true);
@@ -288,7 +324,11 @@ const ConnectScreen = () => {
       <div className={styles.qrContainer}>
         <div className={styles.qrCode}>
           <QRCode
-            value={channelSecret ?? ""}
+            value={
+              isRegeneratingQR || hasPairingError
+                ? ""
+                : (pairingSession?.secret ?? "")
+            }
             size={200}
             bgColor="#2f4f4f"
             fgColor="#fff"
@@ -296,7 +336,8 @@ const ConnectScreen = () => {
           <p className={styles.scanMe}>Scan Me</p>
           <button
             className={styles.regenerateButton}
-            onClick={() => regenerateQR()}
+            onClick={rotatePairingQR}
+            disabled={isRegeneratingQR}
           >
             <img src={refreshIcon} alt="Regenerate QR Code" />
           </button>
@@ -306,8 +347,10 @@ const ConnectScreen = () => {
           refresh to get fresh key session.
         </p>
       </div>
-      {deviceType && (
+      {deviceType && requestContext && (
         <ModalsManager
+          key={requestContext.expectedRoom}
+          context={requestContext}
           openModal={openModal}
           closeModalHandler={closeModalHandler}
           deviceType={deviceType}
@@ -331,6 +374,12 @@ const ConnectScreen = () => {
           pairingCode={pairingCode}
         />
       )}
+      <ErrorModal
+        isOpen={packetError !== null}
+        onClose={() => setPacketError(null)}
+        errorMessage={packetError ?? ""}
+        onRetry={() => setPacketError(null)}
+      />
       <div className={styles.versionTag}>Version {version}</div>
       <SubscriptionsModal
         isOpen={isSubscriptionsModalOpen}

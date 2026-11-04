@@ -171,7 +171,7 @@ fn get_bitbox_data_dir() -> PathBuf {
 pub async fn list_devices(
     network: Network,
     wallet: Option<Wallet<'_>>,
-    app_handle: Option<tauri::AppHandle>,
+    pairing_context: Option<(tauri::AppHandle, String)>,
 ) -> Result<Vec<Box<dyn HWI + Send>>, Box<dyn Error>> {
     let mut hws = Vec::new();
 
@@ -245,17 +245,26 @@ pub async fn list_devices(
                 .await
                 {
                     let pairing_code = device.pairing_code();
-                    if let (Some(code), Some(handle)) = (pairing_code.clone(), &app_handle) {
+                    if let (Some(code), Some((handle, room))) =
+                        (pairing_code.clone(), &pairing_context)
+                    {
                         handle
-                            .emit_all("bitbox-pairing-code", code)
+                            .emit_all(
+                                "bitbox-pairing-code",
+                                serde_json::json!({ "room": room, "code": code }),
+                            )
                             .unwrap_or_else(|e| eprintln!("Failed to emit pairing code: {}", e));
                     }
 
                     if let Ok(device) = device.wait_confirm().await {
-                        if let (true, Some(handle)) = (pairing_code.is_some(), app_handle.as_ref())
+                        if let (true, Some((handle, room))) =
+                            (pairing_code.is_some(), pairing_context.as_ref())
                         {
                             handle
-                                .emit_all("bitbox-pairing-code", "SUCCESS")
+                                .emit_all(
+                                    "bitbox-pairing-code",
+                                    serde_json::json!({ "room": room, "code": "SUCCESS" }),
+                                )
                                 .unwrap_or_else(|e| {
                                     eprintln!("Failed to emit pairing success: {}", e)
                                 });

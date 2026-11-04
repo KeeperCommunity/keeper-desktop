@@ -1,7 +1,7 @@
 {
   "name": "keeper-desktop",
   "private": true,
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,11 +12,14 @@
     "lint:fix": "eslint 'src/**/*.{js,jsx,ts,tsx}' --fix",
     "format": "prettier --write 'src/**/*.{js,jsx,ts,tsx,json,css,md}'",
     "format:check": "prettier --check 'src/**/*.{js,jsx,ts,tsx,json,css,md}'",
+    "test:channel": "tsx --test src/screens/ConnectScreen/validateChannelMessage.test.ts",
     "get-hwi": "tsx scripts/get-hwi.ts --cleanup",
     "postinstall": "tsx scripts/get-hwi.ts",
     "tauri:lint": "cd src-tauri && cargo clippy --all-targets --all-features -- -D warnings",
     "tauri:format": "cd src-tauri && cargo fmt",
-    "tauri:format:check": "cd src-tauri && cargo fmt -- --check"
+    "tauri:format:check": "cd src-tauri && cargo fmt -- --check",
+    "test:transport": "node scripts/check-transport-trust.mjs",
+    "test:native-tls": "node scripts/test-native-tls.cjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.52.1",
@@ -52,5 +55,8 @@
     "tsx": "^4.19.1",
     "typescript": "^5.2.2",
     "vite": "^6.3.2"
+  },
+  "engines": {
+    "node": ">=22.23.4 <23"
   }
 }

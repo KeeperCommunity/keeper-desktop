@@ -1,6 +1,10 @@
 import { useState } from "react";
 import hwiService from "../services/hwiService";
 import {
+  ChannelActionContext,
+  requireCurrentRoom,
+} from "../services/channelSession";
+import {
   HWI_ACTION,
   HWIDevice,
   HWIDeviceType,
@@ -8,6 +12,7 @@ import {
 } from "../helpers/devices";
 
 interface UseDeviceActionsProps {
+  context: ChannelActionContext;
   network: NetworkType | null;
   deviceType: HWIDeviceType;
   actionType: HWI_ACTION;
@@ -25,6 +30,7 @@ interface UseDeviceActionsProps {
 }
 
 export const useDeviceActions = ({
+  context,
   network,
   deviceType,
   actionType,
@@ -44,32 +50,41 @@ export const useDeviceActions = ({
 
   const handleContinue = async () => {
     setIsLoading(true);
-    await new Promise((resolve) => setTimeout(resolve, 100));
     try {
+      requireCurrentRoom(context);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      requireCurrentRoom(context);
       switch (actionType) {
         case "connect": {
           const devices = await hwiService.fetchDevices(
+            context,
             deviceType,
             network?.toLowerCase(),
           );
-          await onConnectResult(devices);
+          if (context.isCurrent()) await onConnectResult(devices);
           break;
         }
         case "shareXpubs":
-          await hwiService.shareXpubs(accountNumber ?? 0);
-          onActionSuccess();
+          await hwiService.shareXpubs(context, accountNumber ?? 0);
+          if (context.isCurrent()) onActionSuccess();
           break;
         case "healthCheck":
-          await hwiService.performHealthCheck(accountNumber ?? 0);
-          onActionSuccess();
+          await hwiService.performHealthCheck(context, accountNumber ?? 0);
+          if (context.isCurrent()) onActionSuccess();
           break;
         case "signTx":
           if (!psbt) {
             onError("PSBT is required");
             return;
           }
-          await hwiService.signTx(psbt, miniscriptPolicy, walletName, hmac);
-          onActionSuccess();
+          await hwiService.signTx(
+            context,
+            psbt,
+            miniscriptPolicy,
+            walletName,
+            hmac,
+          );
+          if (context.isCurrent()) onActionSuccess();
           break;
         case "registerMultisig":
           if (!descriptor && !miniscriptPolicy) {
@@ -77,12 +92,13 @@ export const useDeviceActions = ({
             return;
           }
           await hwiService.registerMultisig(
+            context,
             descriptor,
             miniscriptPolicy,
             walletName,
             expectedAddress ?? "",
           );
-          onActionSuccess();
+          if (context.isCurrent()) onActionSuccess();
           break;
         case "verifyAddress":
           if (!descriptor && (!miniscriptPolicy || addressIndex === null)) {
@@ -90,6 +106,7 @@ export const useDeviceActions = ({
             return;
           }
           await hwiService.verifyAddress(
+            context,
             descriptor,
             miniscriptPolicy,
             addressIndex,
@@ -97,14 +114,14 @@ export const useDeviceActions = ({
             hmac,
             expectedAddress ?? "",
           );
-          onActionSuccess();
+          if (context.isCurrent()) onActionSuccess();
           break;
         default:
           throw new Error("Unsupported action type");
       }
     } catch (error) {
       console.error(`Error performing ${actionType} action:`, error);
-      onError((error as any).toString()); // eslint-disable-line @typescript-eslint/no-explicit-any
+      if (context.isCurrent()) onError((error as any).toString()); // eslint-disable-line @typescript-eslint/no-explicit-any
     } finally {
       setIsLoading(false);
     }

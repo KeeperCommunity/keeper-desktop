@@ -7,8 +7,13 @@ import TrezorIcon from "../../assets/hww/icons-modal/trezor.svg";
 import ErrorIcon from "../../assets/error-popup-icon.svg";
 import hwiService from "../../services/hwiService";
 import { NetworkType } from "../../helpers/devices";
+import {
+  ChannelActionContext,
+  requireCurrentRoom,
+} from "../../services/channelSession";
 
 interface TrezorPinModalProps {
+  context: ChannelActionContext;
   isOpen: boolean;
   network: NetworkType | null;
   onClose: () => void;
@@ -16,6 +21,7 @@ interface TrezorPinModalProps {
 }
 
 const TrezorPinModal = ({
+  context,
   isOpen,
   network,
   onClose,
@@ -33,24 +39,33 @@ const TrezorPinModal = ({
     if (pin.length < 4) {
       return showError("PIN must be at least 4 digits");
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
     setIsLoading(true);
     try {
-      await hwiService.sendPin(pin);
+      requireCurrentRoom(context);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      requireCurrentRoom(context);
+      await hwiService.sendPin(context, pin);
       const devices = await hwiService.fetchDevices(
+        context,
         "trezor",
         network?.toLowerCase(),
       );
       await hwiService.setHWIClient(
+        context,
         devices[0].fingerprint,
         "trezor",
         network!.toLowerCase(),
       );
-      onSuccess();
+      if (context.isCurrent()) onSuccess();
     } catch {
+      if (!context.isCurrent()) return;
       // TODO: Show exact error
-      await hwiService.promptPin();
-      return showError("Wrong PIN entered");
+      try {
+        await hwiService.promptPin(context);
+      } catch {
+        if (!context.isCurrent()) return;
+      }
+      if (context.isCurrent()) return showError("Wrong PIN entered");
     } finally {
       setIsLoading(false);
     }

@@ -5,6 +5,7 @@ mod channel;
 mod device;
 mod hwi;
 mod miniscript_hwi;
+mod transport_trust;
 use async_hwi::AddressScript;
 use bitcoin::base64::{engine::general_purpose, Engine as _};
 use bitcoin::Address;
@@ -81,17 +82,26 @@ fn get_channel_secret(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn generate_encryption_key(state: State<'_, AppState>) -> Result<String, String> {
+fn generate_encryption_key(state: State<'_, AppState>) -> Result<Value, String> {
     let mut state = state.try_lock().map_err(|e| e.to_string())?;
-    state
+    let secret = state
         .channel
         .generate_encryption_key()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "secret": secret, "room": state.channel.room }))
 }
 
 #[tauri::command]
-fn emit_to_channel(state: State<'_, AppState>, event_data: Value) -> Result<(), String> {
+fn emit_to_channel(
+    state: State<'_, AppState>,
+    event_data: Value,
+    expected_room: String,
+) -> Result<(), String> {
     let state = state.try_lock().map_err(|e| e.to_string())?;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
     state
         .channel
@@ -108,9 +118,17 @@ fn emit_to_channel(state: State<'_, AppState>, event_data: Value) -> Result<(), 
 
 #[tauri::command]
 async fn hwi_enumerate(
-    _: State<'_, AppState>,
+    state: State<'_, AppState>,
     network: Option<bitcoin::Network>,
+    expected_room: String,
 ) -> Result<Vec<Result<HWIDevice, String>>, String> {
+    {
+        let state = state.lock().await;
+        state
+            .channel
+            .require_room(&expected_room)
+            .map_err(|e| e.to_string())?;
+    }
     HWIAppClient::enumerate(network.map(HWIChain::from))
         .map(|devices| {
             devices
@@ -124,9 +142,17 @@ async fn hwi_enumerate(
 #[tauri::command]
 async fn async_hwi_enumerate(
     app_handle: tauri::AppHandle,
-    _: State<'_, AppState>,
+    state: State<'_, AppState>,
     network: Option<bitcoin::Network>,
+    expected_room: String,
 ) -> Result<Vec<Result<HWIDevice, String>>, String> {
+    {
+        let state = state.lock().await;
+        state
+            .channel
+            .require_room(&expected_room)
+            .map_err(|e| e.to_string())?;
+    }
     let devices = list_devices(
         network.unwrap_or(bitcoin::Network::Bitcoin),
         Some(Wallet {
@@ -134,7 +160,7 @@ async fn async_hwi_enumerate(
             policy: Some(&"none".to_string()), // Needed in case other devices which aren't the BB02 and require wallet policy are connected
             hmac: None,
         }),
-        Some(app_handle),
+        Some((app_handle, expected_room)),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -164,8 +190,13 @@ fn set_hwi_client(
     fingerprint: Option<String>,
     device_type: HWIDeviceType,
     network: bitcoin::Network,
+    expected_room: String,
 ) -> Result<(), String> {
     let mut state = state.try_lock().map_err(|e| e.to_string())?;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let client = HWIAppClient::find_device(
         None,
         Some(device_type.clone()),
@@ -184,8 +215,16 @@ fn set_hwi_client(
 }
 
 #[tauri::command]
-async fn hwi_get_xpubs(state: State<'_, AppState>, account: usize) -> Result<Value, String> {
+async fn hwi_get_xpubs(
+    state: State<'_, AppState>,
+    account: usize,
+    expected_room: String,
+) -> Result<Value, String> {
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
     let xpub_data = get_xpubs(hwi_state, account).map_err(|e| e.to_string())?;
 
@@ -201,8 +240,16 @@ async fn hwi_get_xpubs(state: State<'_, AppState>, account: usize) -> Result<Val
 }
 
 #[tauri::command]
-async fn hwi_healthcheck(state: State<'_, AppState>, account: usize) -> Result<Value, String> {
+async fn hwi_healthcheck(
+    state: State<'_, AppState>,
+    account: usize,
+    expected_room: String,
+) -> Result<Value, String> {
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
     let xpub_data = get_xpubs(hwi_state, account).map_err(|e| e.to_string())?;
 
@@ -224,8 +271,13 @@ async fn hwi_sign_tx(
     policy: Option<String>,
     wallet_name: Option<String>,
     hmac: Option<String>,
+    expected_room: String,
 ) -> Result<Value, String> {
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
 
     let mut res_hmac = hmac.clone();
@@ -317,8 +369,13 @@ async fn hwi_register_multisig(
     policy: Option<String>,
     wallet_name: Option<String>,
     expected_address: String,
+    expected_room: String,
 ) -> Result<Value, String> {
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
 
     let mut final_address = expected_address.clone();
@@ -373,17 +430,36 @@ async fn hwi_register_multisig(
     }))
 }
 
-#[tauri::command]
-async fn hwi_verify_address(
-    state: State<'_, AppState>,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddressVerificationRequest {
     descriptor: Option<String>,
     policy: Option<String>,
     index: Option<usize>,
     wallet_name: Option<String>,
     hmac: Option<String>,
     expected_address: String,
+}
+
+#[tauri::command]
+async fn hwi_verify_address(
+    state: State<'_, AppState>,
+    request: AddressVerificationRequest,
+    expected_room: String,
 ) -> Result<Value, String> {
+    let AddressVerificationRequest {
+        descriptor,
+        policy,
+        index,
+        wallet_name,
+        hmac,
+        expected_address,
+    } = request;
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
 
     let mut final_address = expected_address.clone();
@@ -477,15 +553,27 @@ async fn hwi_verify_address(
 }
 
 #[tauri::command]
-async fn hwi_prompt_pin(state: State<'_, AppState>) -> Result<(), String> {
+async fn hwi_prompt_pin(state: State<'_, AppState>, expected_room: String) -> Result<(), String> {
     let state = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
     hwi_state.hwi.prompt_pin().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn hwi_send_pin(state: State<'_, AppState>, pin: String) -> Result<(), String> {
+async fn hwi_send_pin(
+    state: State<'_, AppState>,
+    pin: String,
+    expected_room: String,
+) -> Result<(), String> {
     let state: tokio::sync::MutexGuard<'_, AppStateInner> = state.lock().await;
+    state
+        .channel
+        .require_room(&expected_room)
+        .map_err(|e| e.to_string())?;
     let hwi_state = state.hwi.as_ref().ok_or("HWI client not initialized")?;
     hwi_state.hwi.send_pin(&pin).map_err(|e| e.to_string())
 }

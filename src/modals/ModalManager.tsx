@@ -13,8 +13,10 @@ import {
   NetworkType,
 } from "../helpers/devices";
 import { ModalType } from "../hooks/useModalState";
+import { ChannelActionContext } from "../services/channelSession";
 
 interface ModalsManagerProps {
+  context: ChannelActionContext;
   openModal: string | null;
   closeModalHandler: () => void;
   deviceType: HWIDeviceType | null;
@@ -39,6 +41,7 @@ interface ModalsManagerProps {
 }
 
 const ModalsManager = ({
+  context,
   openModal,
   closeModalHandler,
   deviceType,
@@ -64,6 +67,7 @@ const ModalsManager = ({
   return (
     <>
       <DeviceActionModal
+        context={context}
         isOpen={openModal === "deviceAction"}
         onClose={closeModalHandler}
         network={network}
@@ -89,6 +93,7 @@ const ModalsManager = ({
         deviceType={deviceType as HWIDeviceType}
         actionType={currentAction}
         onConnectConfirmed={() => {
+          if (!context.isCurrent()) return;
           if (actionType) {
             setCurrentAction(actionType);
             openModalHandler("deviceAction");
@@ -103,6 +108,7 @@ const ModalsManager = ({
         onClose={closeModalHandler}
         deviceType={deviceType as HWIDeviceType}
         onContinue={() => {
+          if (!context.isCurrent()) return;
           openModalHandler("deviceAction");
         }}
       />
@@ -112,6 +118,7 @@ const ModalsManager = ({
         onClose={closeModalHandler}
         deviceType={deviceType as HWIDeviceType}
         onContinue={() => {
+          if (!context.isCurrent()) return;
           openModalHandler("deviceAction");
         }}
       />
@@ -120,14 +127,17 @@ const ModalsManager = ({
         onClose={closeModalHandler}
         errorMessage={errorMessage}
         onRetry={() => {
+          if (!context.isCurrent()) return;
           openModalHandler("deviceAction");
         }}
       />
       <TrezorPinModal
+        context={context}
         isOpen={openModal === "pin"}
         network={network}
         onClose={closeModalHandler}
         onSuccess={() => {
+          if (!context.isCurrent()) return;
           openModalHandler("deviceActionSuccess");
         }}
       />
