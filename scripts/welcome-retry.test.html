@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- Run npm run dev and open /scripts/welcome-retry.test.html in Chrome. -->
+<title>Welcome screen retry</title>
+<div id="root"></div>
+<output>Running…</output>
+<script type="module">
+  import { act, createElement as h, StrictMode } from "react";
+  import { createRoot } from "react-dom/client";
+  import { MemoryRouter } from "react-router-dom";
+  import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
+  import WelcomeScreen from "../src/screens/WelcomeScreen/WelcomeScreen";
+
+  window.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(document.querySelector("#root"));
+  const result = document.querySelector("output");
+  const calls = [];
+  mockIPC((cmd) => {
+    const request = Promise.withResolvers();
+    calls.push({ cmd, ...request });
+    return request.promise;
+  });
+
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  const spinner = () => document.querySelector('img[alt="Connecting..."]');
+  const button = () => document.querySelector("button");
+
+  try {
+    await act(() =>
+      root.render(h(StrictMode, null, h(MemoryRouter, null, h(WelcomeScreen)))),
+    );
+    check(calls.length === 1 && spinner(), "Expected one startup attempt");
+
+    for (const failure of ["resolve", "reject"]) {
+      const count = calls.length;
+      await act(() => calls.at(-1)[failure](false));
+      const retry = button();
+      check(calls.length === count, "Unexpected automatic retry");
+      check(!spinner() && retry?.textContent === "Try again", "Expected retry");
+      await act(() => {
+        retry.click();
+        check(
+          calls.length === count + 1,
+          "First click must invoke immediately",
+        );
+        retry.click();
+      });
+      check(calls.length === count + 1, "Duplicate retry");
+      check(spinner() && !button(), "Expected only the spinner while pending");
+    }
+
+    await act(() => calls.at(-1).resolve(true));
+    check(
+      calls.every(({ cmd }) => cmd === "connect_channel"),
+      "Wrong command",
+    );
+    check(
+      !spinner() && button()?.textContent === "Get Started",
+      "Expected success",
+    );
+    check(document.querySelector('a[href="/connect"]'), "Missing connect link");
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL " + error.message;
+    throw error;
+  } finally {
+    await act(() => root.unmount());
+    clearMocks();
+  }
+</script>
