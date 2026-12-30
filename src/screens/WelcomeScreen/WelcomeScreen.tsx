@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/tauri";
+import { version } from "../../../package.json";
 import { Link } from "react-router-dom";
 import keeperLogo from "../../assets/keeper-logo.svg";
 import bithyveLogo from "../../assets/bithyve-logo.svg";
@@ -68,8 +69,8 @@ const WelcomeScreen = () => {
         >
           <img src={errorIcon} alt="Error" className={styles.errorIcon} />
           <div className={styles.errorMessage}>
-            <h3>Couldn’t connect to Keeper</h3>
-            <p>Check your connection and try again.</p>
+            <h3>Couldn’t connect · Keeper Desktop {version}</h3>
+            <p>If retrying fails, try another network.</p>
           </div>
           <button onClick={connectChannel}>Try again</button>
         </div>

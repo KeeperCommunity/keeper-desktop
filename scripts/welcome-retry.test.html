@@ -8,6 +8,7 @@
   import { createRoot } from "react-dom/client";
   import { MemoryRouter } from "react-router-dom";
   import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
+  import { version } from "../package.json";
   import WelcomeScreen from "../src/screens/WelcomeScreen/WelcomeScreen";
 
   window.IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,6 +40,9 @@
       const retry = button();
       check(calls.length === count, "Unexpected automatic retry");
       check(!spinner() && retry?.textContent === "Try again", "Expected retry");
+      const alert = document.querySelector('[role="alert"]')?.textContent;
+      check(alert?.includes(`Desktop ${version}`), "Missing Desktop version");
+      check(alert.includes("another network"), "Missing network hint");
       await act(() => {
         retry.click();
         check(
