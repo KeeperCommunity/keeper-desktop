@@ -1,0 +1,254 @@
+name: Keeper Desktop Windows native and signed staging 0.2.7
+
+on:
+  push:
+    tags:
+      - keeper-desktop-build-v0.2.7-windows-native-20261230
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keeper-desktop-v027-windows
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.85.1'
+  CARGO_INCREMENTAL: '0'
+  TRANSPORT_CERT_SHA256: 6e353dc4f31ed7a051802d5d6ccbf80b5e45a908a05620704a39cbf169e5aed1
+
+jobs:
+  stage_windows_x64:
+    if: github.repository_id == '846051536' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    name: Stage windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      KEEPER_PLATFORM: windows-x64
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out the staging-only workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the installed Windows OpenSSL 3 binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, 'C:\tools', 'C:\')
+          $bins = foreach ($r in $roots) {
+            foreach ($f in @('OpenSSL-Win64','OpenSSL','OpenSSL-Win32','OpenSSL-Light','OpenSSL-3','OpenSSL-Win64-Light')) {
+              $path = Join-Path $r "$f\bin\openssl.exe"
+              if (Test-Path -LiteralPath $path -PathType Leaf) { $path }
+            }
+          }
+          $bins = @($bins) + @(Get-Command -All openssl.exe | ForEach-Object { $_.Source })
+          $chosen = $null
+          foreach ($bin in ($bins | Sort-Object -Unique)) {
+            if (!$bin -or ($bin -notmatch '^C:\\(Program Files( \(x86\))?|OpenSSL[^\\]*|tools|ProgramData\\chocolatey)\\')) { continue }
+            $v = (& $bin version)
+            if ($LASTEXITCODE -eq 0 -and $v -match '^OpenSSL 3\.') { $chosen = $bin; Write-Host "Selected $v"; break }
+          }
+          if (!$chosen) { throw 'Runner OpenSSL 3 installation unavailable' }
+          "KEEPER_OPENSSL=$chosen" >> $env:GITHUB_ENV
+          Split-Path $chosen -Parent >> $env:GITHUB_PATH
+      - name: Verify the exact application parent and public CMS transport before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py prepare "$KEEPER_PLATFORM"
+      - name: Set up the locked Node toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.23.4'
+      - name: Prepare the target Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v22.23.4
+          rustup toolchain install 1.85.1 --profile minimal --target "$RUST_TARGET"
+          rustc --version | grep '^rustc 1\.85\.1 '
+      - name: Install frozen npm packages and verify channel and transport source
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run test:channel
+          npm run test:transport
+      - name: Fetch the exact locked Rust dependency graph for isolated TLS checks
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Verify native app exclusion of a disposable OS-added root
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Split-Path $env:KEEPER_OPENSSL -Parent
+          $env:PATH = "$bin;$env:PATH"
+          node -e "const os=require('node:child_process').execFileSync('openssl',['version'],{encoding:'utf8'}).trim();if(!os.startsWith('OpenSSL 3.'))throw Error('Native toolchain mismatch');console.log(os)"
+          if ($LASTEXITCODE -ne 0) { throw 'Native OpenSSL 3 check failed' }
+          node "$env:GITHUB_WORKSPACE/.github/desktop-v027-native-trust.cjs" run
+      - name: Verify removal of the exact disposable OS root before signing
+        if: always()
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Split-Path $env:KEEPER_OPENSSL -Parent
+          $env:PATH = "$bin;$env:PATH"
+          node -e "const os=require('node:child_process').execFileSync('openssl',['version'],{encoding:'utf8'}).trim();if(!os.startsWith('OpenSSL 3.'))throw Error('Native toolchain mismatch');console.log(os)"
+          if ($LASTEXITCODE -ne 0) { throw 'Native OpenSSL 3 check failed' }
+          node "$env:GITHUB_WORKSPACE/.github/desktop-v027-native-trust.cjs" cleanup
+      - name: Generate release icons from the reviewed release source
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri icon app-icons/release-icon.png
+      - name: Import the existing Windows release identity
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WINDOWS_CERTIFICATE -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) { throw 'Missing Windows signing inputs' }
+          $pfx = Join-Path $env:RUNNER_TEMP ('keeper-v027-' + [Guid]::NewGuid() + '.pfx')
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password)
+            $signer = @($imported | Where-Object { $_.HasPrivateKey -and $_.Thumbprint -eq 'C65BED6047BF3E1B42777C049CBC921F88E1B167' })
+            if ($signer.Count -ne 1) { throw 'Existing Windows certificate did not match' }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+      - name: Build the locked Windows packages
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri build -- --target "$RUST_TARGET" --config src-tauri/tauri.release.conf.json --ci -- --locked
+      - name: Verify both Windows installers against the exact historical public signer
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = Join-Path $PWD "src-tauri/target/$env:RUST_TARGET/release/bundle"
+          $exe = @(Get-ChildItem -LiteralPath (Join-Path $root 'nsis') -File -Filter '*.exe')
+          $msi = @(Get-ChildItem -LiteralPath (Join-Path $root 'msi') -File -Filter '*.msi')
+          if ($exe.Count -ne 1 -or $msi.Count -ne 1) { throw 'Unexpected Windows installer count' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $tool = Get-ChildItem -LiteralPath $sdk -Directory | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $tool) { throw 'Windows SDK SignTool is unavailable' }
+          $thumb = 'C65BED6047BF3E1B42777C049CBC921F88E1B167'
+          $derSha = '76ee0701a4dc2b92496c287241db14673bd2f8cbc4ad17fb2242372d463fdb70'
+          $expected = @('Keeper.Desktop_0.2.7_x64-setup.exe','Keeper.Desktop_0.2.7_x64_en-US.msi')
+          function CertSha($certificate) {
+            return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($certificate.RawData)).ToLowerInvariant()
+          }
+          function ExactLeaf($certificate) {
+            return ($null -ne $certificate -and $certificate.Thumbprint -eq $thumb -and
+              $certificate.RawData.Length -eq 931 -and (CertSha $certificate) -eq $derSha -and
+              [Convert]::ToBase64String($certificate.SubjectName.RawData) -eq [Convert]::ToBase64String($certificate.IssuerName.RawData))
+          }
+          function RootInventory($store) {
+            return @($store.Certificates | ForEach-Object { $_.Thumbprint + ':' + (CertSha $_) } | Sort-Object)
+          }
+          $items = @($exe[0], $msi[0])
+          $pre = @{}
+          $publicLeaf = $null
+          foreach ($asset in $items) {
+            $name = $asset.Name.Replace(' ', '.')
+            if ($name -notin $expected -or $pre.ContainsKey($name)) { throw 'Unexpected Windows installer name' }
+            $signature = Get-AuthenticodeSignature -LiteralPath $asset.FullName
+            if (-not (ExactLeaf $signature.SignerCertificate) -or -not $signature.TimeStamperCertificate -or
+                $signature.Status -eq 'HashMismatch') { throw 'Historical Windows signer or timestamp mismatch' }
+            if ($null -eq $publicLeaf) {
+              $publicLeaf = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([byte[]]$signature.SignerCertificate.RawData)
+              if ($publicLeaf.HasPrivateKey -or -not (ExactLeaf $publicLeaf)) { throw 'Verification anchor is not the exact public-only leaf' }
+            }
+            $pre[$name] = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset.FullName).Hash.ToLowerInvariant()
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable hosted Windows verifier required' }
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
+          $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+          $result = @{}
+          $removeExact = $false
+          $before = $null
+          try {
+            $before = (RootInventory $store) -join "`n"
+            $existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumb })
+            if ($existing.Count -gt 1 -or ($existing.Count -eq 1 -and (-not (ExactLeaf $existing[0]) -or $existing[0].HasPrivateKey))) {
+              throw 'Unexpected existing Windows Root anchor'
+            }
+            if ($existing.Count -eq 0) {
+              $removeExact = $true
+              $store.Add($publicLeaf)
+            }
+            $selected = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumb })
+            if ($selected.Count -ne 1 -or -not (ExactLeaf $selected[0]) -or $selected[0].HasPrivateKey) { throw 'Exact public Root anchor not readable' }
+            foreach ($asset in $items) {
+              $name = $asset.Name.Replace(' ', '.')
+              $signature = Get-AuthenticodeSignature -LiteralPath $asset.FullName
+              if ($signature.Status -ne 'Valid' -or -not (ExactLeaf $signature.SignerCertificate) -or -not $signature.TimeStamperCertificate) {
+                throw ('WinVerifyTrust failed with exact historical anchor: ' + [string]$signature.Status)
+              }
+              $null = @(& $tool verify /pa /all /v /tw $asset.FullName 2>&1)
+              if ($LASTEXITCODE -ne 0) { throw ('SignTool exact-anchor verification failed: ' + [string]$LASTEXITCODE) }
+              $assetHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset.FullName).Hash.ToLowerInvariant()
+              if ($assetHash -ne $pre[$name]) { throw 'Windows installer changed during verification' }
+              $result[$name] = @{ thumbprint=$thumb; timestamp=$true; verification='valid'; asset_sha256=$assetHash;
+                                  anchor_der_sha256=$derSha; trust_scope='disposable_exact_historical_leaf_only' }
+            }
+          } finally {
+            try {
+              if ($removeExact) {
+                $current = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumb })
+                if ($current.Count -gt 1 -or ($current.Count -eq 1 -and (-not (ExactLeaf $current[0]) -or $current[0].HasPrivateKey))) {
+                  throw 'Refused to remove an unrecognized Windows Root entry'
+                }
+                if ($current.Count -eq 1) { $store.Remove($current[0]) }
+              }
+              if ($null -eq $before -or ((RootInventory $store) -join "`n") -ne $before) { throw 'Windows Root store restoration not verified' }
+            } finally {
+              $store.Dispose()
+              $publicLeaf.Dispose()
+            }
+          }
+          if ($result.Count -ne 2) { throw 'Both Windows installers did not verify' }
+          foreach ($row in $result.Values) { $row.root_store_restored = $true }
+          $result | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding utf8NoBOM -Path (Join-Path $env:RUNNER_TEMP 'keeper-v027-windows-signatures.json')
+      - name: Validate the allowlist and encrypt build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py package "$KEEPER_PLATFORM"
+      - name: Upload only the encrypted short-lived artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keeper-desktop-v0.2.7-${{ env.KEEPER_PLATFORM }}
+          path: ${{ runner.temp }}/keeper-v027-encrypted/keeper-desktop-v0.2.7-${{ env.KEEPER_PLATFORM }}.zip.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Check startup and recovery on the Windows package
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/check-windows.ps1" -ReleaseDir "$env:RUNNER_TEMP/keeper-v027-source/src-tauri/target/x86_64-pc-windows-msvc/release"
