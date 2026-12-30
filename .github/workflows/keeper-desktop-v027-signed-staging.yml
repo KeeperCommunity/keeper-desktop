@@ -1,0 +1,143 @@
+name: Keeper Desktop Windows channel verification 0.2.7
+
+on:
+  push:
+    tags:
+      - keeper-desktop-build-v0.2.7-channel-20261230
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keeper-desktop-v027-network
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.85.1'
+  CARGO_INCREMENTAL: '0'
+  TRANSPORT_CERT_SHA256: 6e353dc4f31ed7a051802d5d6ccbf80b5e45a908a05620704a39cbf169e5aed1
+
+jobs:
+  stage_windows_x64:
+    if: github.repository_id == '846051536' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    name: Verify Windows polling and WebSocket
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      KEEPER_PLATFORM: windows-x64
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out the staging-only workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the installed Windows OpenSSL 3 binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, 'C:\tools', 'C:\')
+          $bins = foreach ($r in $roots) {
+            foreach ($f in @('OpenSSL-Win64','OpenSSL','OpenSSL-Win32','OpenSSL-Light','OpenSSL-3','OpenSSL-Win64-Light')) {
+              $path = Join-Path $r "$f\bin\openssl.exe"
+              if (Test-Path -LiteralPath $path -PathType Leaf) { $path }
+            }
+          }
+          $bins = @($bins) + @(Get-Command -All openssl.exe | ForEach-Object { $_.Source })
+          $chosen = $null
+          foreach ($bin in ($bins | Sort-Object -Unique)) {
+            if (!$bin -or ($bin -notmatch '^C:\\(Program Files( \(x86\))?|OpenSSL[^\\]*|tools|ProgramData\\chocolatey)\\')) { continue }
+            $v = (& $bin version)
+            if ($LASTEXITCODE -eq 0 -and $v -match '^OpenSSL 3\.') { $chosen = $bin; Write-Host "Selected $v"; break }
+          }
+          if (!$chosen) { throw 'Runner OpenSSL 3 installation unavailable' }
+          "KEEPER_OPENSSL=$chosen" >> $env:GITHUB_ENV
+          Split-Path $chosen -Parent >> $env:GITHUB_PATH
+      - name: Verify the exact application parent and public CMS transport before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py prepare "$KEEPER_PLATFORM"
+      - name: Set up the locked Node toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.23.4'
+      - name: Prepare the target Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v22.23.4
+          rustup toolchain install 1.85.1 --profile minimal --target "$RUST_TARGET"
+          rustc --version | grep '^rustc 1\.85\.1 '
+      - name: Fetch the exact locked Rust dependency graph for isolated TLS checks
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test live Windows polling TLS and Socket.IO without room or signing material
+        shell: bash
+        timeout-minutes: 9
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        run: |
+          set -euo pipefail
+          cd src-tauri
+          mkdir "$RUNNER_TEMP/keeper-transport-live"
+          export KEEPER_PROBE="$RUNNER_TEMP/keeper-transport-live"
+          cp src/gtsr1x.der "$KEEPER_PROBE/gtsr1x.der"
+          cp src/transport_trust.rs "$KEEPER_PROBE/lib.rs"
+          cp Cargo.lock "$KEEPER_PROBE/Cargo.lock"
+          sed 's|../src/transport_trust.rs|lib.rs|;s/\[dev-dependencies\]/rust_socketio = "=0.6.0"/' transport-tests/Cargo.toml > "$KEEPER_PROBE/Cargo.toml"
+          cd "$KEEPER_PROBE"
+          cat >> Cargo.toml <<'TOML'
+
+          [[bin]]
+          name = "probe"
+          path = "probe.rs"
+          TOML
+          cat > probe.rs <<'RS'
+          use std::{net::TcpStream,io::{Read,Write},time::Duration};
+          use rust_socketio::{ClientBuilder, TransportType};
+          use keeper_transport_tests::channel_tls_connector;
+          fn main(){
+              let host="channel.bitcoinkeeper.app";
+              let stream=TcpStream::connect((host,443)).expect("TCP failed");
+              stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+              stream.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+              let client=channel_tls_connector().expect("TLS configuration failed");
+              match client.connect(host,stream){
+                  Ok(mut tls)=>{
+                      println!("Windows app TLS succeeded");
+                      tls.write_all(b"GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: channel.bitcoinkeeper.app\r\nConnection: close\r\n\r\n").unwrap();
+                      let mut reply=[0u8;128];
+                      let n=tls.read(&mut reply).expect("Polling probe failed");
+                      assert!(reply[..n].starts_with(b"HTTP/1.1 200")); println!("Windows polling HTTP 200");
+                  },
+                  Err(native_tls::HandshakeError::Failure(_))=>panic!("Windows app TLS handshake failed"),
+                  Err(_)=>panic!("Windows app TLS blocked")
+              }
+              let result=ClientBuilder::new("https://channel.bitcoinkeeper.app/").tls_config(channel_tls_connector().unwrap()).connect();
+              match result {
+                  Ok(c)=>{println!("Windows production Socket.IO connected"); let _=c.disconnect();},
+                  Err(e)=>{
+                      let text=e.to_string().to_lowercase();
+                      for kind in ["certificate","tls","dns","timed out","timeout","refused","reset","10054","os error","error sending","handshake","websocket","polling","connect","http status","proxy","protocol"] {
+                          if text.contains(kind) { println!("Socket.IO error category: {}",kind); }
+                      }
+                      panic!("Socket.IO failed without pairing");
+                  }
+              }
+              for (label, transport) in [("polling",TransportType::Polling),("WebSocket",TransportType::Websocket),("WebSocket upgrade",TransportType::WebsocketUpgrade)] {
+                  let result=ClientBuilder::new("https://channel.bitcoinkeeper.app/").tls_config(channel_tls_connector().unwrap()).transport_type(transport).connect();
+                  match result {
+                      Ok(c)=>{println!("Windows {} connected",label); let _=c.disconnect();},
+                      Err(_)=>panic!("Windows {} failed",label)
+                  }
+              }
+          }
+          RS
+          cargo metadata --offline --format-version 1 > /dev/null
+          cargo run --offline --locked --bin probe
