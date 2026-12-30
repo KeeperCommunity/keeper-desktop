@@ -1,0 +1,230 @@
+name: Keeper Desktop silicon verification 0.2.7
+
+on:
+  push:
+    tags:
+      - keeper-desktop-build-v0.2.7-silicon-20261230
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keeper-desktop-v027-silicon
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.85.1'
+  CARGO_INCREMENTAL: '0'
+  TRANSPORT_CERT_SHA256: 6e353dc4f31ed7a051802d5d6ccbf80b5e45a908a05620704a39cbf169e5aed1
+
+jobs:
+  native_macos_arm64:
+    if: github.repository_id == '846051536' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1
+    name: Verify native macos-arm64
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      gate: ${{ steps.native.outputs.gate }}
+    env:
+      KEEPER_PLATFORM: macos-arm64
+      RUST_TARGET: aarch64-apple-darwin
+    steps:
+      - name: Check out the staging-only workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the tag and exact application parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_prefix=$(brew --prefix openssl@3)
+          export PATH="$openssl_prefix/bin:$PATH"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py prepare "$KEEPER_PLATFORM"
+      - name: Set up the locked Node toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.23.4'
+      - name: Prepare the target Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v22.23.4
+          rustup toolchain install 1.85.1 --profile minimal --target "$RUST_TARGET"
+          rustc --version | grep '^rustc 1\.85\.1 '
+      - name: Fetch the exact locked Rust dependency graph for isolated TLS checks
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Run the exact OS-root fixture on this secret-free VM
+        id: native
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_prefix=$(brew --prefix openssl@3)
+          export PATH="$openssl_prefix/bin:$PATH"
+          node "$GITHUB_WORKSPACE/.github/desktop-v027-native-trust.cjs" run-retire
+          printf '%s\n' 'gate=passed' >> "$GITHUB_OUTPUT"
+
+  sign_macos_arm64:
+    needs: native_macos_arm64
+    if: github.repository_id == '846051536' && github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1 && needs.native_macos_arm64.outputs.gate == 'passed'
+    name: Stage macos-arm64
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      KEEPER_PLATFORM: macos-arm64
+      RUST_TARGET: aarch64-apple-darwin
+      NATIVE_GATE: ${{ needs.native_macos_arm64.outputs.gate }}
+    steps:
+      - name: Check out the staging-only workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the tag and exact application parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_prefix=$(brew --prefix openssl@3)
+          export PATH="$openssl_prefix/bin:$PATH"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py prepare "$KEEPER_PLATFORM"
+      - name: Set up the locked Node toolchain
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.23.4'
+      - name: Prepare the target Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v22.23.4
+          rustup toolchain install 1.85.1 --profile minimal --target "$RUST_TARGET"
+          rustc --version | grep '^rustc 1\.85\.1 '
+      - name: Install frozen npm packages and verify channel and transport source
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run test:channel
+          npm run test:transport
+      - name: Generate release icons from the reviewed release source
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri icon app-icons/release-icon.png
+      - name: Build the signed macOS packages
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_CERTIFICATE" && test -n "$APPLE_CERTIFICATE_PASSWORD" && test -n "$APPLE_SIGNING_IDENTITY"
+          test -n "$APPLE_ID" && test -n "$APPLE_PASSWORD" && test "$APPLE_TEAM_ID" = Y5TCB759QL
+          xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --output-format json > /dev/null
+          toolgroup=$(mktemp -d "$RUNNER_TEMP/keeper-notary.XXXXXX")
+          cat > "$toolgroup/xcrun" <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          if [[ "${1:-}" == notarytool && "${2:-}" == submit ]]; then
+            note=$(mktemp "$RUNNER_TEMP/keeper-apple-submit.XXXXXX")
+            if ! /usr/bin/xcrun "$@" --no-s3-acceleration --timeout 30m > "$note" 2>"$note.err"; then
+              echo 'Apple submission failed using direct upload' >&2
+              exit 1
+            fi
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "Accepted"' "$note"
+            cat "$note"
+          else
+            exec /usr/bin/xcrun "$@"
+          fi
+          SCRIPT
+          chmod 700 "$toolgroup/xcrun"
+          export PATH="$toolgroup:$PATH"
+          npm run tauri build -- --target "$RUST_TARGET" --config src-tauri/tauri.release.conf.json --ci -- --locked
+      - name: Verify the app and explicitly notarize and staple the outer DMG
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle="$PWD/src-tauri/target/$RUST_TARGET/release/bundle"
+          app="$bundle/macos/Keeper Desktop.app"
+          dmgs=("$bundle"/dmg/*.dmg)
+          test "${#dmgs[@]}" -eq 1 && test -d "$app" && test "$APPLE_TEAM_ID" = Y5TCB759QL
+          dmg="${dmgs[0]}"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = com.keeper.desktop
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = 0.2.7
+          executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+          test "$executable" = 'Keeper Desktop'
+          case "$RUST_TARGET" in aarch64-apple-darwin) arch=arm64 ;; x86_64-apple-darwin) arch=x86_64 ;; *) exit 1 ;; esac
+          test "$(lipo -archs "$app/Contents/MacOS/$executable")" = "$arch"
+          codesign --verify --deep --strict "$app"
+          codesign --verify --strict "$dmg"
+          cert_sha=0e4d2fdb41ec30eba6516f15c0cd5c3cd2c8dc210d823962ab7307882d41139f
+          for item in "$app" "$dmg"; do
+            inspect=$(mktemp -d "$RUNNER_TEMP/keeper-cert.XXXXXX")
+            codesign -d --extract-certificates="$inspect/codesign" "$item" >/dev/null 2>&1
+            actual=$(shasum -a 256 "$inspect/codesign0" | awk '{print $1}')
+            test "$actual" = "$cert_sha"
+            codesign -dv --verbose=4 "$item" 2>&1 | grep '^TeamIdentifier=Y5TCB759QL$'
+          done
+          xcrun stapler validate "$app"
+          spctl --assess --type execute "$app"
+          notarization="$RUNNER_TEMP/keeper-v027-notary.json"
+          xcrun notarytool submit "$dmg" --no-s3-acceleration --wait --timeout 30m --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --output-format json > "$notarization" 2> "$RUNNER_TEMP/keeper-v027-notary.err"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1],encoding="utf-8"))["status"] == "Accepted"' "$notarization"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          codesign --verify --strict "$dmg"
+          spctl --assess --type open --context context:primary-signature "$dmg"
+      - name: Validate the allowlist and encrypt build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_prefix=$(brew --prefix openssl@3)
+          export PATH="$openssl_prefix/bin:$PATH"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" .github/scripts/keeper-desktop-v027.py package "$KEEPER_PLATFORM"
+      - name: Upload only the encrypted short-lived artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keeper-desktop-v0.2.7-${{ env.KEEPER_PLATFORM }}
+          path: ${{ runner.temp }}/keeper-v027-encrypted/keeper-desktop-v0.2.7-${{ env.KEEPER_PLATFORM }}.zip.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Check startup and recovery on the signed Mac app
+        timeout-minutes: 6
+        shell: bash
+        working-directory: ${{ runner.temp }}/keeper-v027-source
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 "$GITHUB_WORKSPACE/.github/check-mac.py" "$PWD/src-tauri/target/$RUST_TARGET/release/bundle/macos/Keeper Desktop.app" || rc=$?
+          if [[ $rc == 2 ]]; then
+            echo "::warning::Native offline and live startup passed. No Accessibility permission. Interactive retry still needs separate validation."
+          elif [[ $rc != 0 ]]; then exit "$rc"; fi
