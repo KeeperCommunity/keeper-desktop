@@ -30,10 +30,37 @@ fn trusted_roots() -> impl Iterator<Item = &'static [u8]> {
         })
 }
 
+// Schannel may select the cross-signed R1 path. native-tls compares full DER,
+// so recognize this one encoding only while the filtered bundle trusts R1.
+// Source: https://pki.goog/repo/certs/gtsr1x.der
+// Remove when the cross-sign disappears or before expiry on 2028-01-28.
+#[cfg(any(windows, test))]
+const GTS_R1_CROSS: &[u8] = include_bytes!("gtsr1x.der");
+
+#[cfg(any(windows, test))]
+const GTS_R1_SHA256: &str = "d947432abde7b7fa90fc2e6b59101b1280e0e1c7e4e40fa3c6887fff57a7f4cf";
+
+#[cfg(any(windows, test))]
+fn windows_roots(
+    roots: impl Iterator<Item = &'static [u8]>,
+) -> impl Iterator<Item = &'static [u8]> {
+    roots.flat_map(|root| {
+        let alias = (format!("{:x}", Sha256::digest(root)) == GTS_R1_SHA256
+            && format!("{:x}", Sha256::digest(GTS_R1_CROSS))
+                == "3ee0278df71fa3c125c4cd487f01d774694e6fc57e0cd94c24efd769133918e5"
+            && !WITHDRAWN_ROOTS.contains(&Sha256::digest(GTS_R1_CROSS).into()))
+        .then_some(GTS_R1_CROSS);
+        std::iter::once(root).chain(alias)
+    })
+}
+
 /// A current, app-owned trust bundle for both Engine.IO polling and WebSocket.
 /// No OS or user-added root can silently reinstate an explicitly withdrawn root.
 pub fn channel_tls_connector() -> Result<native_tls::TlsConnector, native_tls::Error> {
-    connector_with_roots(trusted_roots())
+    let roots = trusted_roots();
+    #[cfg(windows)]
+    let roots = windows_roots(roots);
+    connector_with_roots(roots)
 }
 
 fn connector_with_roots<'a>(
@@ -92,6 +119,28 @@ mod tests {
             .unwrap()
             .connect("localhost", stream)
             .is_err());
+    }
+
+    #[test]
+    fn windows_alias_requires_the_exact_filtered_root() {
+        let original = trusted_roots()
+            .find(|der| format!("{:x}", Sha256::digest(der)) == GTS_R1_SHA256)
+            .unwrap();
+        let mut expected: Vec<_> = trusted_roots().collect();
+        let index = expected.iter().position(|&der| der == original).unwrap();
+        expected.insert(index + 1, GTS_R1_CROSS);
+        assert!(windows_roots(trusted_roots()).eq(expected));
+
+        let without_r1 = || trusted_roots().filter(|&der| der != original);
+        assert!(windows_roots(without_r1()).eq(without_r1()));
+
+        // Exact DER Subject and SubjectPublicKeyInfo ranges in the two pinned certificates.
+        assert_eq!(&original[148..221], &GTS_R1_CROSS[167..240]);
+        assert_eq!(&original[221..771], &GTS_R1_CROSS[240..790]);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&GTS_R1_CROSS[240..790])),
+            "871a9194f4eed5b312ff40c84c1d524aed2f778bbff25f138cf81f680a7adc67"
+        );
     }
 
     #[test]

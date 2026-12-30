@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-desktop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes-gcm",
  "async-hwi",

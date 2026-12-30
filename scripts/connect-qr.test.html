@@ -1,0 +1,135 @@
+<!doctype html>
+<meta charset="utf-8" />
+<!-- Run npm run dev and open /scripts/connect-qr.test.html in Chrome. -->
+<title>Pairing QR states</title>
+<div id="root"></div>
+<output>Running…</output>
+<script type="module">
+  import { act, createElement as h, StrictMode } from "react";
+  import { createRoot } from "react-dom/client";
+  import {
+    QueryClient,
+    QueryClientProvider,
+    notifyManager,
+  } from "@tanstack/react-query";
+  import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
+  import ConnectScreen from "../src/screens/ConnectScreen/ConnectScreen";
+
+  window.IS_REACT_ACT_ENVIRONMENT = true;
+  notifyManager.setScheduler(queueMicrotask);
+  const client = new QueryClient();
+  const container = document.querySelector("#root");
+  const root = createRoot(container);
+  const result = document.querySelector("output");
+  const calls = [];
+  let onMessage;
+  mockIPC((cmd, { message }) => {
+    if (cmd === "tauri") {
+      if (message.cmd === "listen" && message.event === "channel-message")
+        onMessage = window["_" + message.handler];
+      return 1;
+    }
+    if (cmd !== "generate_encryption_key") throw new Error("Unexpected IPC");
+    const request = Promise.withResolvers();
+    calls.push(request);
+    return request.promise;
+  });
+
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function expectQR(visible) {
+    check(
+      !!container.querySelector("canvas, svg") === visible,
+      "Wrong QR visibility",
+    );
+    check(
+      container.textContent.includes("Scan Me") === visible,
+      "Wrong scan prompt",
+    );
+  }
+
+  function preparing() {
+    expectQR(false);
+    check(
+      container.textContent.includes("Preparing") &&
+        !container.querySelector("button"),
+      "Expected preparation",
+    );
+  }
+
+  async function rotate(retry) {
+    const count = calls.length;
+    const button = container.querySelector("button");
+    if (retry) {
+      expectQR(false);
+      check(
+        container.querySelector('[role="alert"]') &&
+          button?.textContent === "Try again",
+        "Expected failure with retry",
+      );
+    }
+    await act(() => button.click());
+    check(calls.length === count + 1, "Expected one rotation");
+    preparing();
+  }
+
+  const room = "a".repeat(64);
+  const secret = "b".repeat(64);
+  async function expectInactive() {
+    await act(() => onMessage({ payload: { room, data: {} } }));
+    check(container.textContent.includes("inactive room"), "Room still active");
+    await act(() =>
+      [...container.querySelectorAll("button")]
+        .find((b) => b.textContent === "×")
+        .click(),
+    );
+  }
+
+  try {
+    await act(() =>
+      root.render(
+        h(
+          StrictMode,
+          null,
+          h(QueryClientProvider, { client }, h(ConnectScreen)),
+        ),
+      ),
+    );
+    check(calls.length === 1, "Expected one initial request");
+    preparing();
+    for (const invalid of [
+      null,
+      { room },
+      { secret },
+      { room, secret: " " },
+      { room: 42, secret },
+      { room, secret: "invalid" },
+    ]) {
+      await act(() => calls.at(-1).resolve(invalid));
+      await expectInactive();
+      await rotate(true);
+    }
+    await act(() => calls.at(-1).resolve({ room, secret }));
+    expectQR(true);
+    await rotate(false);
+    await expectInactive();
+    await act(() => calls.at(-1).reject(new Error("Mock failure")));
+    await expectInactive();
+    await rotate(true);
+    await act(() =>
+      calls.at(-1).resolve({ room: "c".repeat(64), secret: "d".repeat(64) }),
+    );
+    expectQR(true);
+    await expectInactive();
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL " + error.message;
+    throw error;
+  } finally {
+    await act(() => root.unmount());
+    client.clear();
+    clearMocks();
+  }
+</script>

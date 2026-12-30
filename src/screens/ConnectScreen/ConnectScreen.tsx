@@ -33,6 +33,10 @@ import {
   currentBitboxPairingCode,
 } from "../../services/channelSession";
 
+// Native pairing returns a hex-encoded 32-byte key and room digest.
+const isPairingValue = (value: unknown) =>
+  typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
 const ConnectScreen = () => {
   const { openModal, openModalHandler, closeModalHandler } = useModalState();
 
@@ -111,27 +115,35 @@ const ConnectScreen = () => {
     [openModalHandler, requestContext],
   );
   const {
-    data: pairingSession,
+    data: session,
     refetch: regenerateQR,
     isFetching: isRegeneratingQR,
     isError: hasPairingError,
   } = useQuery({
     queryKey: ["channelSecret"],
-    queryFn: () =>
-      invoke<{ secret: string; room: string }>("generate_encryption_key"),
+    queryFn: async () => {
+      const session = await invoke<{ secret: string; room: string }>(
+        "generate_encryption_key",
+      );
+      if (!isPairingValue(session?.room) || !isPairingValue(session?.secret)) {
+        throw new Error("Invalid pairing session");
+      }
+      return session;
+    },
+    retry: false,
+    networkMode: "always",
     staleTime: 15 * 60 * 1000, // 15 minutes
     refetchOnWindowFocus: false,
   });
 
+  // A failed refetch can leave the previous session in the query cache.
+  const pairingSession = isRegeneratingQR || hasPairingError ? null : session;
   useLayoutEffect(() => {
-    activeRoom.current =
-      isRegeneratingQR || hasPairingError
-        ? null
-        : (pairingSession?.room ?? null);
+    activeRoom.current = pairingSession?.room ?? null;
     return () => {
       activeRoom.current = null;
     };
-  }, [pairingSession, isRegeneratingQR, hasPairingError]);
+  }, [pairingSession]);
 
   const rotatePairingQR = () => {
     // Invalidate queued events and close pending actions before native rotation.
@@ -322,30 +334,36 @@ const ConnectScreen = () => {
         </div>
       </div>
       <div className={styles.qrContainer}>
-        <div className={styles.qrCode}>
-          <QRCode
-            value={
-              isRegeneratingQR || hasPairingError
-                ? ""
-                : (pairingSession?.secret ?? "")
-            }
-            size={200}
-            bgColor="#2f4f4f"
-            fgColor="#fff"
-          />
-          <p className={styles.scanMe}>Scan Me</p>
-          <button
-            className={styles.regenerateButton}
-            onClick={rotatePairingQR}
-            disabled={isRegeneratingQR}
-          >
-            <img src={refreshIcon} alt="Regenerate QR Code" />
-          </button>
-        </div>
-        <p className={styles.qrNote}>
-          Make sure no one is around you when you scan this. You can always
-          refresh to get fresh key session.
-        </p>
+        {pairingSession ? (
+          <>
+            <div className={styles.qrCode}>
+              <QRCode
+                value={pairingSession.secret}
+                size={200}
+                bgColor="#2f4f4f"
+                fgColor="#fff"
+              />
+              <p className={styles.scanMe}>Scan Me</p>
+              <button
+                className={styles.regenerateButton}
+                onClick={rotatePairingQR}
+              >
+                <img src={refreshIcon} alt="Regenerate QR Code" />
+              </button>
+            </div>
+            <p className={styles.qrNote}>
+              Make sure no one is around you when you scan this. You can always
+              refresh to get fresh key session.
+            </p>
+          </>
+        ) : isRegeneratingQR ? (
+          <p role="status">Preparing pairing QR code…</p>
+        ) : (
+          <>
+            <p role="alert">Couldn’t prepare the pairing QR code.</p>
+            <button onClick={rotatePairingQR}>Try again</button>
+          </>
+        )}
       </div>
       {deviceType && requestContext && (
         <ModalsManager
